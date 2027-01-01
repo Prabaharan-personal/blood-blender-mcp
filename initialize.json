@@ -1,0 +1,1 @@
+{"protocolVersion": "2025-06-18", "capabilities": {"prompts": {}, "resources": {}, "tools": {}}, "serverInfo": {"name": "blood-blender-mcp", "version": "0.2.0"}, "instructions": "One headless Blender per stdio connection. Use session launch first. Check tool schemas for supported actions. Use absolute paths. Save before closing. Script execution defaults to off."}

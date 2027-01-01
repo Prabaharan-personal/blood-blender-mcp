@@ -1,0 +1,332 @@
+namespace blender
+
+@derive(Copy)
+priv struct Session {
+    revision: u64 = 0,
+    running: bool = false,
+}
+
+priv fn raw(a: std.json.Cursor, key: str, fallback: str) -> str fails { std.json.Bad, std.Malformed } {
+    if a.opt_field(key)? is .Some(v) { return std.text.from_utf8_slice(v.raw()?)? }
+    fallback.clone()
+}
+
+priv fn exchange(mut state: Session, op: str, data: str) -> str needs { Py, std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let pool = Pool {}
+    let args = std.json.Cursor.new(data)
+    let action = args.str_or("action", "") ?? ""
+    let change = match op {
+        "Object" | "Modifier" | "Set" | "Batch" | "MeshEdit" | "Uv" | "Bake" | "Stage" | "Exec" => true,
+        "Animate" => action != "get",
+        "Material" => action != "list",
+        "Render" => action == "configure",
+        _ => false,
+    }
+    if change {
+        pool.op("ed.undo_push", r#"{"message":"Blood edit"}"#) catch { Failed { message } => {
+            pool.clear()
+            return failure(message)
+        } }
+    }
+    let answer = execute(mut pool, mut state, op, std.json.Cursor.new(data)) catch {
+        Failed { message } => failure(message),
+        std.json.Bad { .. } => failure("Missing or invalid arguments"),
+        std.Malformed { .. } => failure("Malformed text"),
+        std.sys.IoError { .. } => failure("File operation failed"),
+    }
+    pool.clear()
+    if change {
+        if (std.json.Cursor.new(answer).opt_bool("isError") ?? .None).unwrap_or(false) || (args.opt_bool("dry_run") ?? .None).unwrap_or(false) {
+            rollback(mut pool) catch { Failed { message } => {
+                pool.clear()
+                return failure("Rollback failed: $message")
+            } }
+            pool.clear()
+        } else {
+            state.revision += 1
+        }
+    }
+    answer
+}
+
+priv fn rollback(mut p: Pool) needs { Py } fails { Failed } {
+    p.op("ed.undo_push", r#"{"message":"Discarded changes"}"#)?
+    p.op("ed.undo", "{}")?
+}
+
+priv fn execute(mut p: Pool, mut state: Session, op: str, a: std.json.Cursor) -> str needs { Py, std.sys.Fs, std.sys.Process, std.sys.Env } fails { Failed, std.json.Bad, std.Malformed, std.sys.IoError } {
+    let bpy = p.hold(Py.module(c"bpy"))?
+    let action = a.str_or("action", "")?
+    let pid = std.sys.Process.pid()
+    if op == "Session" || op == "Instances" {
+        if action == "launch" {
+            if state.running { return failure("One Blender per server") }
+            if a.opt_str("file")? is .Some(file) {
+                let path = std.json.encode(file)
+                p.op("wm.open_mainfile", "{\"filepath\":$path,\"use_scripts\":false}")?
+            }
+            state.running = true
+        }
+        if action == "close" {
+            p.op("wm.read_factory_settings", r#"{"use_empty":true}"#)?
+            state.running = false
+            state.revision = 0
+        }
+        return "{\"content\":[{\"type\":\"text\",\"text\":\"Blender $pid\"}],\"structuredContent\":{\"pid\":$pid}}"
+    }
+    let scene = p.path(bpy, "context.scene")?
+    let objects = p.path(bpy, "data.objects")?
+    let name = a.str_or("name", "")?
+    if op == "Scene" {
+        let rev = state.revision
+        let text = "revision $rev\n"
+        let n = Py.size(objects)
+        if n > 0 {
+            for i in 0..n.to_u64() {
+                let obj = p.index(objects, i)?
+                let label = p.describe(obj, "name")?
+                if name != "" && !label.contains(name) { continue }
+                let kind = p.describe(obj, "type")?
+                let loc = p.describe(obj, "location")?
+                text.push("$label $kind $loc\n")
+            }
+        }
+        return content(text)
+    }
+    if op == "File" && (action == "" || action == "info") { return content(p.describe(bpy, "data.filepath")?) }
+    if op == "Render" && action == "settings" { return content(p.describe(scene, "render.engine")?) }
+    if op == "Inspect" && action == "mesh" {
+        let obj = p.at(objects, a.field("object")?.as_str()?)?
+        let verts = Py.size(p.path(obj, "data.vertices")?)
+        let faces = Py.size(p.path(obj, "data.polygons")?)
+        return content("$verts vertices, $faces faces")
+    }
+    if op == "Measure" {
+        let obj = p.at(objects, a.field("objects")?.index(0)?.as_str()?)?
+        return content(p.describe(obj, "dimensions")?)
+    }
+    if std.sys.Env.var_non_empty("BMCP_READ_ONLY").unwrap_or("0") != "0" { return failure("Read only") }
+    if op == "Object" && action == "create" {
+        let kind = a.str_or("kind", "cube")?
+        let method = match kind {
+            "sphere" => "mesh.primitive_uv_sphere_add",
+            "cube" | "plane" | "cone" | "cylinder" | "grid" | "circle" | "ico_sphere" | "monkey" | "torus" => "mesh.primitive_${kind}_add",
+            "camera" | "empty" | "text" | "armature" => "object.${kind}_add",
+            _ => return failure("Unsupported primitive"),
+        }
+        let loc = raw(a, "location", "[0,0,0]")?
+        p.op(method, "{\"location\":$loc}")?
+        let obj = p.path(bpy, "context.object")?
+        if name != "" { p.set(obj, "name", std.json.encode(name))? }
+        return content(p.describe(obj, "name")?)
+    }
+    if op == "Exec" {
+        if std.sys.Env.var_non_empty("BMCP_EXEC").unwrap_or("off") != "full" { return failure("Script execution disabled") }
+        let builtins = p.hold(Py.module(c"builtins"))?
+        let sys = p.hold(Py.module(c"sys"))?
+        let io = p.hold(Py.module(c"io"))?
+        let stdout = p.get(sys, "stdout")?
+        let buffer = p.method(io, "StringIO", [])?
+        let globals = p.decode("{}")?
+        let key = p.hold(Py.string("bpy"))?
+        let _ = p.method(globals, "__setitem__", [key,bpy])?
+        let code = p.hold(Py.string(a.field("code")?.as_str()?))?
+        if Py.put(sys, "stdout\0", buffer) != 0 { let _ = p.hold(0)? }
+        let _ = p.method(builtins, "exec", [code,globals]) catch { e => {
+            let _ = Py.put(sys, "stdout\0", stdout)
+            fail e
+        } }
+        let _ = Py.put(sys, "stdout\0", stdout)
+        let output = p.method(buffer, "getvalue", [])?
+        return content(p.show(output)?)
+    }
+    if op == "Render" && action != "" && action != "run" && action != "configure" { return failure("Background jobs unavailable") }
+    if op == "Bake" || op == "Stage" || op == "Look" || op == "Render" { return visual(mut p, bpy, op, a)? }
+    if op == "Undo" {
+        if a.opt_bool("redo")?.unwrap_or(false) {
+            p.op("ed.redo", "{}")?
+        } else {
+            p.op("ed.undo_push", r#"{"message":"Current"}"#)?
+            p.op("ed.undo", "{}")?
+        }
+        return content("History updated")
+    }
+    if op == "Batch" {
+        if a.u64_or("expected_revision", state.revision)? != state.revision { return failure("Revision mismatch") }
+        let steps = a.field("steps")?
+        let answers = ""
+        let count: u64 = 0
+        while steps.next_elem()? is .Some(step) {
+            let kind = operation(step.field("op")?.as_str()?)
+            count += 1
+            let reply = if count > 200 || kind == "Batch" || kind == "Session" || kind == "File" || kind == "Undo" || kind == "Exec" || kind == "Render" {
+                failure("Invalid batch step")
+            } else {
+                let args = raw(step, "args", "{}")?
+                execute(mut p, mut state, kind, std.json.Cursor.new(args)) ?? failure("Batch operation failed")
+            }
+            if std.json.Cursor.new(reply).opt_bool("isError")?.unwrap_or(false) {
+                return reply
+            }
+            answers.push("$reply\n")
+        }
+        return content(answers)
+    }
+    if op == "Nodes" || op == "Set" || op == "Inspect" {
+        let obj = p.target(bpy, a.field("target")?.as_str()?)?
+        if op == "Set" { p.apply(obj, a.field("values")?)? }
+        if op == "Nodes" {
+            let nodes = p.path(obj, "node_tree.nodes")?
+            let out = ""
+            let n = Py.size(nodes)
+            if n > 0 {
+                for i in 0..n.to_u64() {
+                    let node = p.index(nodes, i)?
+                    let label = p.describe(node, "name")?
+                    out.push("$label\n")
+                }
+            }
+            return content(out)
+        }
+        return content(p.show(obj)?)
+    }
+    if op == "File" {
+        let path = raw(a, "path", "null")?
+        let params = "{\"filepath\":$path}"
+        match action {
+            "save" => p.op("wm.save_as_mainfile", params)?,
+            "open" => p.op("wm.open_mainfile", "{\"filepath\":$path,\"use_scripts\":false}")?,
+            "new" => p.op("wm.read_factory_settings", r#"{"use_empty":true}"#)?,
+            "export" => p.op("export_scene.gltf", params)?,
+            "import" => p.op("import_scene.gltf", params)?,
+            _ => return failure("Unsupported file action"),
+        }
+        return content("$action complete")
+    }
+    if op == "Animate" {
+        if action == "key" || action == "clear" {
+            let obj = p.target(bpy, a.field("target")?.as_str()?)?
+            if action == "clear" {
+                let _ = p.method(obj, "animation_data_clear", [])?
+                return content("Animation cleared")
+            }
+            let keys = a.field("keys")?
+            while keys.next_elem()? is .Some(key) {
+                let field = key.field("path")?.as_str()?
+                if field.starts_with("_") { return failure("Invalid key path") }
+                if key.opt_field("value")? is .Some(v) { p.set(obj, field, std.text.from_utf8_slice(v.raw()?)?)? }
+                let frame = key.field("frame")?.as_f64()?
+                let index = key.i64_or("index", -1)?
+                let path = std.json.encode(field)
+                let method = p.get(obj, "keyframe_insert")?
+                let kw = p.decode("{\"data_path\":$path,\"frame\":$frame,\"index\":$index}")?
+                let _ = p.invoke(method, [], kw)?
+            }
+            return content("Keyframes inserted")
+        }
+        for key in ["frame_start", "frame_end"] {
+            if a.opt_field(key)? is .Some(v) { p.set(scene, key, std.text.from_utf8_slice(v.raw()?)?)? }
+        }
+        if a.opt_field("frame")? is .Some(frame) {
+            let value = p.decode(std.text.from_utf8_slice(frame.raw()?)?)?
+            let _ = p.method(scene, "frame_set", [value])?
+        }
+        if a.opt_u64("fps")? is .Some(rate) {
+            let render = p.get(scene, "render")?
+            p.set(render, "fps", "$rate")?
+        }
+        return content(p.describe(scene, "frame_current")?)
+    }
+    if op == "Material" {
+        let mats = p.path(bpy, "data.materials")?
+        if action == "list" {
+            let out = ""
+            let n = Py.size(mats)
+            if n > 0 {
+                for i in 0..n.to_u64() {
+                    let item = p.index(mats, i)?
+                    let label = p.describe(item, "name")?
+                    out.push("$label\\n")
+                }
+            }
+            return content(out)
+        }
+        let label = p.hold(Py.string(name))?
+        let mat = p.at(mats, name) ?? p.method(mats, "new", [label])?
+        p.set(mat, "use_nodes", "true")?
+        let nodes = p.path(mat, "node_tree.nodes")?
+        let shader = p.at(nodes, "Principled BSDF")?
+        let inputs = p.get(shader, "inputs")?
+        for key in ["base_color","metallic","roughness","alpha"] {
+            if a.opt_field(key)? is .Some(v) {
+                let field = match key { "base_color" => "Base Color", "metallic" => "Metallic", "roughness" => "Roughness", _ => "Alpha" }
+                let slot = p.at(inputs, field)?
+                p.set(slot, "default_value", std.text.from_utf8_slice(v.raw()?)?)?
+            }
+        }
+        let targets = a.field("objects")?
+        while targets.next_elem()? is .Some(target) {
+            let obj = p.at(objects, target.as_str()?)?
+            let _ = p.method(obj, "data.materials.append", [mat])?
+        }
+        return content(name)
+    }
+    if op == "MeshEdit" || op == "Uv" || op == "Modifier" || op == "Object" {
+        let obj = p.select(bpy, objects, a.field("objects")?)?
+        if op == "Modifier" {
+            if action == "remove" || action == "apply" {
+                let encoded = std.json.encode(name)
+                let method = if action == "remove" { "object.modifier_remove" } else { "object.modifier_apply" }
+                p.op(method, "{\"modifier\":$encoded}")?
+                return content(action)
+            }
+            let kind = a.field("type")?.as_str()?
+            let label = p.hold(Py.string(if name == "" { kind } else { name }))?
+            let value = p.hold(Py.string(kind))?
+            let modifier = p.method(obj, "modifiers.new", [label, value])?
+            if a.opt_field("props")? is .Some(props) { p.apply(modifier, props)? }
+            return content(p.describe(modifier, "name")?)
+        }
+        if op == "Object" {
+            match action {
+                "delete" => p.op("object.delete", "{}")?,
+                "duplicate" => p.op("object.duplicate", "{}")?,
+                "join" => p.op("object.join", "{}")?,
+                "apply" => p.op("object.transform_apply", "{}")?,
+                "select" => {},
+                "rename" => p.set(obj, "name", std.json.encode(name))?,
+                "transform" => {
+                    for key in ["location","scale"] {
+                        if a.opt_field(key)? is .Some(v) { p.set(obj, key, std.text.from_utf8_slice(v.raw()?)?)? }
+                    }
+                },
+                _ => return failure("Unsupported object action"),
+            }
+            return content(action)
+        }
+        let kind = if op == "Uv" { a.str_or("method", "smart")? } else { a.field("op")?.as_str()? }
+        let method = match kind {
+            "triangulate" => "mesh.quads_convert_to_tris",
+            "quads" => "mesh.tris_convert_to_quads",
+            "subdivide" => "mesh.subdivide",
+            "flip" => "mesh.flip_normals",
+            "normals" => "mesh.normals_make_consistent",
+            "merge" => "mesh.remove_doubles",
+            "fill_holes" => "mesh.fill_holes",
+            "delete_loose" => "mesh.delete_loose",
+            "smart" => "uv.smart_project",
+            "cube" => "uv.cube_project",
+            "unwrap" => "uv.unwrap",
+            _ => return failure("Unknown mesh or UV operation"),
+        }
+        p.op("object.mode_set", r#"{"mode":"EDIT"}"#)?
+        p.op("mesh.select_all", r#"{"action":"SELECT"}"#)?
+        p.op(method, "{}") catch { e => {
+            p.op("object.mode_set", r#"{"mode":"OBJECT"}"#)?
+            fail e
+        } }
+        p.op("object.mode_set", r#"{"mode":"OBJECT"}"#)?
+        return content(method)
+    }
+    failure("Unsupported operation $op")
+}

@@ -1,0 +1,159 @@
+namespace blender
+
+pub extern service Py {
+    fn module(name: std.ffi.CStr) -> u64 = "PyImport_ImportModule"
+    fn attr(obj: u64, @ptr key: [u8]) -> u64 = "PyObject_GetAttrString"
+    fn put(obj: u64, @ptr key: [u8], value: u64) -> i32 = "PyObject_SetAttrString"
+    fn item(obj: u64, key: u64) -> u64 = "PyObject_GetItem"
+    fn size(obj: u64) -> i64 = "PyObject_Size"
+    fn call(obj: u64, args: u64, kwargs: u64) -> u64 = "PyObject_Call"
+    fn tuple(n: i64) -> u64 = "PyTuple_New"
+    fn slot(t: u64, i: i64, v: u64) -> i32 = "PyTuple_SetItem"
+    fn string(data: [u8]) -> u64 = "PyUnicode_FromStringAndSize"
+    fn text(obj: u64) -> std.ffi.CStr = "PyUnicode_AsUTF8"
+    fn show(obj: u64) -> u64 = "PyObject_Str"
+    fn retain(obj: u64) = "Py_IncRef"
+    fn release(obj: u64) = "Py_DecRef"
+    fn exception() -> u64 = "PyErr_GetRaisedException"
+    fn write(fd: i32, bytes: [u8]) -> i64 = "write"
+}
+
+pub struct Pool { refs: Vec<u64> = [] }
+pub struct Failed { message: str }
+
+pub fn Pool.hold(mut p: Pool, obj: u64) -> u64 needs { Py } fails { Failed } {
+    if obj == 0 {
+        let exc = Py.exception()
+        let msg = "Blender API call failed"
+        if exc != 0 {
+            let desc = Py.show(exc)
+            if desc != 0 {
+                msg = Py.text(desc).to_str() ?? "Blender error"
+                Py.release(desc)
+            }
+            Py.release(exc)
+        }
+        fail Failed { message: msg }
+    }
+    p.refs.push(obj)
+    obj
+}
+
+pub fn Pool.clear(mut p: Pool) needs { Py } {
+    for i in 0..p.refs.len() { Py.release(p.refs[p.refs.len() - 1 - i]) }
+    p.refs = []
+}
+
+pub fn Pool.get(mut p: Pool, obj: u64, key: str) -> u64 needs { Py } fails { Failed } {
+    p.hold(Py.attr(obj, "$key\0"))?
+}
+
+pub fn Pool.show(mut p: Pool, obj: u64) -> str needs { Py } fails { Failed } {
+    Py.text(p.hold(Py.show(obj))?).to_str() ?? "?"
+}
+
+pub fn Pool.invoke(mut p: Pool, method: u64, values: Vec<u64>, kwargs: u64) -> u64 needs { Py } fails { Failed } {
+    let t = p.hold(Py.tuple(values.len().to_i64()))?
+    for i in 0..values.len() {
+        Py.retain(values[i])
+        if Py.slot(t, i.to_i64(), values[i]) != 0 { return p.hold(0)? }
+    }
+    p.hold(Py.call(method, t, kwargs))?
+}
+
+pub fn Pool.decode(mut p: Pool, s: str) -> u64 needs { Py } fails { Failed } {
+    let json = p.hold(Py.module(c"json"))?
+    let loads = p.get(json, "loads")?
+    let v = p.hold(Py.string(s))?
+    p.invoke(loads, [v], 0)?
+}
+
+pub fn Pool.set(mut p: Pool, obj: u64, key: str, raw: str) needs { Py } fails { Failed } {
+    let value = p.decode(raw)?
+    if Py.put(obj, "$key\0", value) != 0 { let _ = p.hold(0)? }
+}
+
+pub fn Pool.path(mut p: Pool, base: u64, path: str) -> u64 needs { Py } fails { Failed } {
+    let v = base
+    for key in path.split(".") { v = p.get(v, key)? }
+    v
+}
+
+pub fn Pool.op(mut p: Pool, path: str, args: str) needs { Py } fails { Failed } {
+    let bpy = p.hold(Py.module(c"bpy"))?
+    let method = p.path(bpy, "ops.$path")?
+    let kw = p.decode(args)?
+    let reply = p.invoke(method, [], kw)?
+    if !p.show(reply)?.contains("FINISHED") { fail Failed { message: "$path did not finish" } }
+}
+priv fn failure(message: str) -> str {
+    let s = std.json.encode(message)
+    "{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":$s}]}"
+}
+
+priv fn content(message: str) -> str {
+    let s = std.json.encode(message)
+    "{\"content\":[{\"type\":\"text\",\"text\":$s}]}"
+}
+
+
+pub fn Pool.at(mut p: Pool, obj: u64, key: str) -> u64 needs { Py } fails { Failed } {
+    let k = p.hold(Py.string(key))?
+    p.hold(Py.item(obj, k))?
+}
+
+pub fn Pool.index(mut p: Pool, obj: u64, i: u64) -> u64 needs { Py } fails { Failed } {
+    let k = p.decode("$i")?
+    p.hold(Py.item(obj, k))?
+}
+
+pub fn Pool.describe(mut p: Pool, obj: u64, field: str) -> str needs { Py } fails { Failed } {
+    let v = p.path(obj, field)?
+    p.show(v)?
+}
+
+pub fn Pool.method(mut p: Pool, obj: u64, field: str, args: Vec<u64>) -> u64 needs { Py } fails { Failed } {
+    let method = p.path(obj, field)?
+    p.invoke(method, args, 0)?
+}
+
+pub fn Pool.select(mut p: Pool, bpy: u64, objects: u64, names: std.json.Cursor) -> u64 needs { Py } fails { Failed, std.json.Bad } {
+    let list = names
+    let first = p.at(objects, names.index(0)?.as_str()?)?
+    p.op("object.select_all", r#"{"action":"DESELECT"}"#)?
+    let yes = p.decode("true")?
+    while list.next_elem()? is .Some(v) {
+        let obj = p.at(objects, v.as_str()?)?
+        let _ = p.method(obj, "select_set", [yes])?
+    }
+    let layer = p.path(bpy, "context.view_layer.objects")?
+    if Py.put(layer, "active\0", first) != 0 { let _ = p.hold(0)? }
+    first
+}
+
+pub fn Pool.target(mut p: Pool, bpy: u64, spec: str) -> u64 needs { Py } fails { Failed } {
+    if spec == "scene" { return p.path(bpy, "context.scene")? }
+    if spec == "render" { return p.path(bpy, "context.scene.render")? }
+    let parts = spec.split(":")
+    if parts.len() != 2 { fail Failed { message: "Expected type:name" } }
+    let group = match parts[0] {
+        "object" => "objects",
+        "material" => "materials",
+        "camera" => "cameras",
+        "light" => "lights",
+        "world" => "worlds",
+        "mesh" => "meshes",
+        _ => fail Failed { message: "Unknown target type" },
+    }
+    let table = p.path(bpy, "data.$group")?
+    p.at(table, parts[1])?
+}
+
+pub fn Pool.apply(mut p: Pool, target: u64, values: std.json.Cursor) needs { Py } fails { Failed, std.json.Bad, std.Malformed } {
+    let fields = values
+    while fields.next_field()? is .Some(f) {
+        let key = std.text.from_utf8_slice(f.key_raw)?
+        if key.starts_with("_") { fail Failed { message: "Private attribute" } }
+        p.set(target, key, std.text.from_utf8_slice(f.value.raw()?)?)?
+    }
+}

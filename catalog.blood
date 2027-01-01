@@ -1,0 +1,95 @@
+namespace blender
+
+priv fn operation(name: str) -> str {
+    match name {
+        "animate" => "Animate",
+        "assets" => "Assets",
+        "bake" => "Bake",
+        "batch" => "Batch",
+        "exec" => "Exec",
+        "file" => "File",
+        "inspect" => "Inspect",
+        "look" => "Look",
+        "material" => "Material",
+        "measure" => "Measure",
+        "mesh_edit" => "MeshEdit",
+        "modifier" => "Modifier",
+        "nodes" => "Nodes",
+        "object" => "Object",
+        "render" => "Render",
+        "scene" => "Scene",
+        "session" => "Session",
+        "set" => "Set",
+        "stage" => "Stage",
+        "undo" => "Undo",
+        "uv" => "Uv",
+        _ => "",
+    }
+}
+
+priv fn prompt(name: str, args: std.json.Cursor) -> str fails { std.json.Bad } {
+    match name {
+        "game_asset" => {
+            let value = args.str_or("asset", "(not specified)")?
+            "Build this in Blender as a game-ready asset: ${value}\n\n1. scene to see what exists. Block out the shape with object create and mesh_edit (or mesh_edit op=set_geometry for exact geometry), real-world scale in metres, origin at the bottom centre (object origin=bottom).\n2. look after each step and fix what looks wrong before adding detail.\n3. Materials with material or nodes; uv method=smart before any texture.\n4. For a high-to-low workflow, bake normal and diffuse from the detailed model onto the low-poly one.\n5. object apply for rotation and scale, then measure action=check with profile game and fix every error with mesh_edit.\n6. file action=export with the preset of the target engine, and report the triangle count and file size."
+        },
+        "product_render" => {
+            let value = args.str_or("subject", "(not specified)")?
+            "Make a clean product render of: ${value}\n\n1. scene and look to see the subject. measure bounds if scale matters.\n2. stage with camera=iso (or a better angle), lighting=studio, ground=plane, engine=CYCLES, samples around 128, resolution 1920x1080.\n3. look view=camera shading=rendered to judge framing and light. Adjust with set (light energy, camera lens) or stage again with another angle.\n4. Improve materials if they look flat (material, or assets for Poly Haven textures and an HDRI).\n5. render to a file and describe what the image shows."
+        },
+        "print_ready" => {
+            let value = args.str_or("object", "(not specified)")?
+            "Prepare this for 3D printing: ${value}\n\n1. measure action=check with profile print. Read every error.\n2. Fix in this order with mesh_edit: merge, delete_loose, degenerate, fill_holes, normals. If it is still not watertight, remesh with a voxel size small enough to keep the detail.\n3. Apply modifiers and transforms (modifier apply, object apply).\n4. measure action=check again until it reports watertight with zero errors, and confirm the size in millimetres is what is wanted.\n5. file action=export with the print preset (STL in millimetres) and report volume and dimensions."
+        },
+        "review_scene" => {
+            let value = args.str_or("focus", "(not specified)")?
+            "Review the current Blender scene and report what should be fixed. Focus: ${value}\n\nUse scene for the inventory, look (angles, then camera if there is one) to see it, measure action=check for mesh problems, measure overlaps for interpenetrating parts, and material list for unused or default materials. Do not change anything. Finish with a short list of concrete problems ordered by importance, each with the tool call that would fix it."
+        },
+        _ => "",
+    }
+}
+
+priv fn validate(data: str, name: str, args: std.json.Cursor) -> str fails { std.json.Bad, std.Malformed } {
+    let tools = std.json.Cursor.new(data).field("tools")?
+    while tools.next_elem()? is .Some(tool) {
+        if tool.str_or("name", "")? != name { continue }
+        let schema = tool.field("inputSchema")?
+        let props = schema.field("properties")?
+        let fields = args
+        while fields.next_field()? is .Some(f) {
+            let key = std.text.from_utf8_slice(f.key_raw)?
+            let .Some(prop) = props.get_field(key)? else { return "Unknown argument '$key' for $name" }
+            if prop.opt_field("enum")? is .Some(options) {
+                let list = options
+                let value = f.value.as_str()?
+                let valid = false
+                while list.next_elem()? is .Some(option) {
+                    if option.as_str()? == value { valid = true }
+                }
+                if !valid { return "Unsupported $key for $name" }
+            }
+            if (prop.str_or("type", "") ?? "") == "array" {
+                let raw = std.text.from_utf8_slice(f.value.raw()?)?
+                if !raw.starts_with("[") { return "$key must be a list" }
+            }
+        }
+        if schema.opt_field("required")? is .Some(required) {
+            let keys = required
+            while keys.next_elem()? is .Some(item) {
+                let key = item.as_str()?
+                if args.opt_field(key)? is .None { return "Missing argument '$key' for $name" }
+            }
+        }
+        return ""
+    }
+    "Unknown tool"
+}
+
+test "routes mesh edit" {
+    assert operation("mesh_edit") == "MeshEdit"
+    assert operation("unknown") == ""
+}
+
+test "prompt interpolation" {
+    assert prompt("game_asset", std.json.Cursor.new(r#"{"asset":"red crate"}"#))?.contains("red crate")
+}

@@ -1,0 +1,7 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+blood check
+blood lint
+blood test
+blood build --emit cdylib --opt 1 -o server.so

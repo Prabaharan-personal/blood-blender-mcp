@@ -1,0 +1,105 @@
+namespace blender
+
+priv fn error(id: str, code: i64, message: str) -> str {
+    let msg = std.json.encode(message)
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":$msg}}"
+}
+
+priv fn result(id: str, data: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$data}"
+}
+
+priv fn route(mut connection: Session, line: str, catalog: Map<str, str>) -> str needs { Py, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.json.Bad, std.Malformed, std.sys.IoError } {
+    let req = std.json.Cursor.new(line)
+    let method = req.str_or("method", "")?
+    if req.str_or("jsonrpc", "")? != "2.0" || method == "" {
+        return error("null", -32600, "Invalid request")
+    }
+    let .Some(key) = req.get_field("id")? else { return "" }
+    let id = std.text.from_utf8_slice(key.raw()?)?
+    if catalog.get_cloned(method) is .Some(data) {
+        return result(id, data)
+    }
+    let params = req.opt_field("params")?.unwrap_or(std.json.Cursor.new("{}"))
+    match method {
+        "ping" | "resources/templates/list" => result(id, if method == "ping" { "{}" } else { "{\"resourceTemplates\":[]}" }),
+        "prompts/get" => {
+            let msg = prompt(params.str_or("name", "")?, params.opt_field("arguments")?.unwrap_or(std.json.Cursor.new("{}")))?
+            if msg == "" { return error(id, -32602, "Unknown prompt") }
+            let text = std.json.encode(msg)
+            result(id, "{\"messages\":[{\"role\":\"user\",\"content\":{\"type\":\"text\",\"text\":$text}}]}")
+        },
+        "resources/read" => {
+            let uri = params.str_or("uri", "")?
+            let op = match uri {
+                "blender://scene" => "Scene",
+                "blender://file" => "File",
+                "blender://instances" => "Instances",
+                _ => return error(id, -32002, "Unknown resource"),
+            }
+            let reply = exchange(mut connection, op, "{}")
+            let text = std.json.encode(std.json.Cursor.new(reply).field("content")?.index(0)?.field("text")?.as_str()?)
+            result(id, "{\"contents\":[{\"uri\":\"$uri\",\"mimeType\":\"text/plain\",\"text\":$text}]}")
+        },
+        "tools/call" => {
+            let name = params.str_or("name", "")?
+            let op = operation(name)
+            if op == "" { return error(id, -32602, "Unknown tool") }
+            let args = params.opt_field("arguments")?.unwrap_or(std.json.Cursor.new("{}"))
+            let raw = std.text.from_utf8_slice(args.raw()?)?
+            let issue = validate(catalog.get_cloned("tools/list").unwrap_or("{}"), name, args) ?? "Invalid arguments"
+            if issue != "" { return result(id, failure(issue)) }
+            let action = args.str_or("action", "")?
+            if op == "Assets" {
+                if action == "search" && args.str_or("source", "polyhaven")? == "polyhaven" { return result(id, search_assets(args)?) }
+                return result(id, failure("Only Poly Haven search is supported"))
+            }
+            result(id, exchange(mut connection, op, raw))
+        },
+        _ => error(id, -32601, "Method not found"),
+    }
+}
+
+@export("serve")
+pub fn serve() -> i32 {
+    provide { Py, std.sys.Host } {
+        run() ?? 1
+    }
+}
+
+priv fn run() -> i32 needs { Py, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+        let catalog: Map<str, str> = Map.new()
+        catalog.insert("tools/list", std.sys.Fs.read_text("tools.json")?)
+        catalog.insert("initialize", std.sys.Fs.read_text("initialize.json")?)
+        catalog.insert("prompts/list", std.sys.Fs.read_text("prompts.json")?)
+        catalog.insert("resources/list", std.sys.Fs.read_text("resources.json")?)
+        let connection = Session {}
+    let line = std.bytes.Bytes.new()
+    loop {
+        let buf = std.bytes.Bytes.new()
+        let n = std.sys.Stdio.read_in(mut buf)?
+        if n == 0 { break }
+        for i in 0..n {
+            let b = buf.byte(i)
+            if b == 10 {
+                let input = line.to_str() ?? "{"
+                line.resize(0, 0)
+                if input == "" { continue }
+                let answer = route(mut connection, input, catalog) catch { std.json.Bad { .. } => error("null", -32700, "Parse error"), _ => ? }
+                if answer != "" {
+                    let data = "$answer\n"
+                    let offset: u64 = 0
+                    while offset < data.len() {
+                        let n = Py.write(3, data[offset..data.len()])
+                        if n <= 0 { return 1 }
+                        offset += n.to_u64()
+                    }
+                }
+            } else {
+                if line.len() >= 67108864 { return 1 }
+                line.push_byte(b)
+            }
+        }
+    }
+    0
+}

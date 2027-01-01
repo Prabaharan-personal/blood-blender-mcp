@@ -1,0 +1,71 @@
+namespace blender
+
+priv fn image_result(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    let data = std.enc.base64_str(bytes, .Standard)
+    "{\"content\":[{\"type\":\"text\",\"text\":\"Image ready\"},{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"$data\"}]}"
+}
+
+priv fn visual(mut p: Pool, bpy: u64, op: str, a: std.json.Cursor) -> str needs { Py, std.sys.Fs } fails { Failed, std.json.Bad, std.Malformed, std.sys.IoError } {
+    let scene = p.path(bpy, "context.scene")?
+    let render = p.get(scene, "render")?
+    if op == "Stage" {
+        p.op("object.camera_add", r#"{"location":[6,-6,6],"rotation":[0.955317,0,0.785398]}"#)?
+        let camera = p.path(bpy, "context.object")?
+        if Py.put(scene, "camera\0", camera) != 0 { let _ = p.hold(0)? }
+        let data = p.get(camera, "data")?
+        p.set(data, "lens", raw(a, "lens", "50")?)?
+        p.op("object.light_add", r#"{"type":"AREA","location":[0,0,6]}"#)?
+        let light = p.path(bpy, "context.object.data")?
+        p.set(light, "energy", "700")?
+        p.set(light, "size", "5")?
+        return content("Isometric camera and area light")
+    }
+    let dir = p.describe(bpy, "app.tempdir")?
+    let path = a.str_or("output", "$dir/blood.png")?
+    if !path.ends_with(".png") { return failure("Choose a PNG output path") }
+    let filename = std.json.encode(path)
+    let cycles = p.get(scene, "cycles")?
+    p.set(render, "engine", raw(a, "engine", "\"CYCLES\"")?)?
+    p.set(cycles, "samples", raw(a, "samples", "2")?)?
+    p.set(cycles, "use_denoising", raw(a, "denoise", "false")?)?
+    if op == "Bake" {
+        let name = a.field("object")?.as_str()?
+        let objects = p.path(bpy, "data.objects")?
+        let encoded = std.json.encode(name)
+        let obj = p.select(bpy, objects, std.json.Cursor.new("[$encoded]"))?
+        let nodes = p.path(obj, "active_material.node_tree.nodes")?
+        let kind = p.hold(Py.string("ShaderNodeTexImage"))?
+        let node = p.method(nodes, "new", [kind])?
+        let label = p.hold(Py.string("$name-bake"))?
+        let size = p.decode(raw(a, "size", "512")?)?
+        let image = p.method(bpy, "data.images.new", [label,size,size])?
+        if Py.put(node, "image\0", image) != 0 || Py.put(nodes, "active\0", node) != 0 { let _ = p.hold(0)? }
+        let pass = match a.str_or("kind","diffuse")? {
+            "normal" => "NORMAL", "ao" => "AO", "diffuse" => "DIFFUSE", "roughness" => "ROUGHNESS",
+            _ => return failure("Unsupported bake pass"),
+        }
+        p.op("object.bake", "{\"type\":\"$pass\"}")?
+        p.set(image, "filepath_raw", filename)?
+        p.set(image, "file_format", "\"PNG\"")?
+        let _ = p.method(image, "save", [])?
+        let _ = p.method(image, "pack", [])?
+        return image_result(path)?
+    }
+    let size = a.u64_or("size", 512)?
+    let width = size
+    let height = size
+    if a.opt_field("resolution")? is .Some(res) {
+        width = res.index(0)?.as_u64()?
+        height = res.index(1)?.as_u64()?
+    }
+    p.set(render, "resolution_x", "$width")?
+    p.set(render, "resolution_y", "$height")?
+    p.set(render, "resolution_percentage", "100")?
+    let format = p.get(render, "image_settings")?
+    p.set(format, "file_format", "\"PNG\"")?
+    p.set(render, "filepath", filename)?
+    if a.str_or("action","run")? == "configure" { return content("Configured") }
+    p.op("render.render", r#"{"write_still":true}"#)?
+    image_result(path)?
+}
