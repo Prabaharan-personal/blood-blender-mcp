@@ -47,7 +47,11 @@ priv fn route(mut connection: Session, line: str, catalog: Map<str, str>) -> str
             if op == "" { return error(id, -32602, "Unknown tool") }
             let args = params.opt_field("arguments")?.unwrap_or(std.json.Cursor.new("{}"))
             let raw = std.text.from_utf8_slice(args.raw()?)?
-            let issue = validate(catalog.get_cloned("tools/list").unwrap_or("{}"), name, args) ?? "Invalid arguments"
+            let schema = catalog.get_cloned("tools/list").unwrap_or("{}")
+            let issue = validate(schema, name, args) ?? "Invalid arguments"
+            if issue == "" && op == "Batch" {
+                issue = validate_batch(schema, args) ?? "Invalid batch arguments"
+            }
             if issue != "" { return result(id, failure(issue)) }
             let action = args.str_or("action", "")?
             if op == "Assets" {

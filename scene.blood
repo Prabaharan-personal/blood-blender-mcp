@@ -15,6 +15,17 @@ priv fn exchange(mut state: Session, op: str, data: str) -> str needs { Py, std.
     let pool = Pool {}
     let args = std.json.Cursor.new(data)
     let action = args.str_or("action", "") ?? ""
+    if std.sys.Env.var_non_empty("BMCP_READ_ONLY").unwrap_or("0") != "0" {
+        let allowed = match op {
+            "Session" => action == "list" || (action == "launch" && ((args.opt_str("file") ?? .Some("")) is .None)),
+            "Instances" | "Scene" | "Inspect" | "Measure" | "Nodes" => true,
+            "File" => action == "" || action == "info",
+            "Material" => action == "list",
+            "Render" => action == "settings",
+            _ => false,
+        }
+        if !allowed { return failure("Read only") }
+    }
     let change = match op {
         "Object" | "Modifier" | "Set" | "Batch" | "MeshEdit" | "Uv" | "Bake" | "Stage" | "Exec" => true,
         "Animate" => action != "get",
@@ -105,7 +116,6 @@ priv fn execute(mut p: Pool, mut state: Session, op: str, a: std.json.Cursor) ->
         let obj = p.at(objects, a.field("objects")?.index(0)?.as_str()?)?
         return content(p.describe(obj, "dimensions")?)
     }
-    if std.sys.Env.var_non_empty("BMCP_READ_ONLY").unwrap_or("0") != "0" { return failure("Read only") }
     if op == "Object" && action == "create" {
         let kind = a.str_or("kind", "cube")?
         let method = match kind {
@@ -159,14 +169,17 @@ priv fn execute(mut p: Pool, mut state: Session, op: str, a: std.json.Cursor) ->
         while steps.next_elem()? is .Some(step) {
             let kind = operation(step.field("op")?.as_str()?)
             count += 1
-            let reply = if count > 200 || kind == "Batch" || kind == "Session" || kind == "File" || kind == "Undo" || kind == "Exec" || kind == "Render" {
-                failure("Invalid batch step")
-            } else {
-                let args = raw(step, "args", "{}")?
-                execute(mut p, mut state, kind, std.json.Cursor.new(args)) ?? failure("Batch operation failed")
+            let args = raw(step, "args", "{}")?
+            let reply = execute(mut p, mut state, kind, std.json.Cursor.new(args)) catch {
+                Failed { message } => failure(message),
+                std.json.Bad { .. } => failure("Invalid arguments"),
+                std.Malformed { .. } => failure("Malformed text"),
+                std.sys.IoError { .. } => failure("File operation failed"),
             }
-            if std.json.Cursor.new(reply).opt_bool("isError")?.unwrap_or(false) {
-                return reply
+            let response = std.json.Cursor.new(reply)
+            if response.opt_bool("isError")?.unwrap_or(false) {
+                let reason = response.field("content")?.index(0)?.field("text")?.as_str()?
+                return failure("Step $count: $reason")
             }
             answers.push("$reply\n")
         }
@@ -246,7 +259,7 @@ priv fn execute(mut p: Pool, mut state: Session, op: str, a: std.json.Cursor) ->
                 for i in 0..n.to_u64() {
                     let item = p.index(mats, i)?
                     let label = p.describe(item, "name")?
-                    out.push("$label\\n")
+                    out.push("$label\n")
                 }
             }
             return content(out)

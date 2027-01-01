@@ -10,13 +10,12 @@ priv fn visual(mut p: Pool, bpy: u64, op: str, a: std.json.Cursor) -> str needs 
     let scene = p.path(bpy, "context.scene")?
     let render = p.get(scene, "render")?
     if op == "Stage" {
-        p.op("object.camera_add", r#"{"location":[6,-6,6],"rotation":[0.955317,0,0.785398]}"#)?
-        let camera = p.path(bpy, "context.object")?
+        let camera = stage_object(mut p, bpy, "CAMERA")?
         if Py.put(scene, "camera\0", camera) != 0 { let _ = p.hold(0)? }
         let data = p.get(camera, "data")?
         p.set(data, "lens", raw(a, "lens", "50")?)?
-        p.op("object.light_add", r#"{"type":"AREA","location":[0,0,6]}"#)?
-        let light = p.path(bpy, "context.object.data")?
+        let lamp = stage_object(mut p, bpy, "LIGHT")?
+        let light = p.get(lamp, "data")?
         p.set(light, "energy", "700")?
         p.set(light, "size", "5")?
         return content("Isometric camera and area light")
@@ -68,4 +67,28 @@ priv fn visual(mut p: Pool, bpy: u64, op: str, a: std.json.Cursor) -> str needs 
     if a.str_or("action","run")? == "configure" { return content("Configured") }
     p.op("render.render", r#"{"write_still":true}"#)?
     image_result(path)?
+}
+
+// Only reuse objects marked by this server, irrespective of user renames.
+priv fn stage_object(mut p: Pool, bpy: u64, kind: str) -> u64 needs { Py } fails { Failed } {
+    let objects = p.path(bpy, "context.scene.objects")?
+    let key = p.hold(Py.string("_blood_mcp_stage"))?
+    let n = Py.size(objects)
+    if n > 0 {
+        for i in 0..n.to_u64() {
+            let obj = p.index(objects, i)?
+            if p.describe(obj, "type")? != kind { continue }
+            let marker = p.method(obj, "get", [key])?
+            if p.show(marker)? == kind { return obj }
+        }
+    }
+    if kind == "CAMERA" {
+        p.op("object.camera_add", r#"{"location":[6,-6,6],"rotation":[0.955317,0,0.785398]}"#)?
+    } else {
+        p.op("object.light_add", r#"{"type":"AREA","location":[0,0,6]}"#)?
+    }
+    let obj = p.path(bpy, "context.object")?
+    let value = p.hold(Py.string(kind))?
+    let _ = p.method(obj, "__setitem__", [key, value])?
+    obj
 }

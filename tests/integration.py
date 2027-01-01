@@ -67,11 +67,45 @@ with tempfile.TemporaryDirectory() as data_dir, subprocess.Popen(
             assert image["type"] == "image"
             assert len(base64.b64decode(image["data"],validate=True)) > 256
         if name == "batch":
-            rejected = call("batch", dict(atomic=True, steps=[
+            before = call("scene", {})
+            assert "BloodCube" in str(before) and "RollbackCube" not in str(before)
+            for invalid in ({"bogus": True}, {"action": "explode"}, {"objects": "Cube"}, {}):
+                direct = call("object", invalid)
+                nested = call("batch", {"steps": [{"op":"object","args":invalid}]})
+                assert direct.get("isError") and nested.get("isError"), (direct, nested)
+                assert nested["content"][0]["text"] == "Step 1: " + direct["content"][0]["text"]
+            rejected = call("batch", dict(steps=[
                 dict(op="object", args=dict(action="create",kind="cube",name="RollbackCube")),
                 dict(op="modifier", args=dict(type="BEVEL",objects=["MissingTarget"]))
             ]))
             assert rejected.get("isError"), rejected
-            assert "RollbackCube" not in call("scene", {})["content"][0]["text"]
+            assert "Unknown argument" not in rejected["content"][0]["text"], rejected
+            reason = rejected["content"][0]["text"]
+            assert reason.startswith("Step 2:") and "MissingTarget" in reason, rejected
+            assert call("scene", {}) == before, rejected
+            print("Rollback verified:", reason)
+        if name == "material":
+            listing = call("material", {"action":"list"})["content"][0]["text"]
+            assert "BloodMat" in listing.splitlines() and "\\n" not in listing, listing
+        if name == "stage":
+            first = call("scene", {})["content"][0]["text"].splitlines()[1:]
+            assert not call("stage", args).get("isError")
+            assert call("scene", {})["content"][0]["text"].splitlines()[1:] == first
     server.stdin.close()
     assert server.wait(timeout=15) == 0
+
+# Run in a separate process so the policy is active before Blender starts.
+with subprocess.Popen(
+    [root / "run"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+    env=dict(os.environ, BMCP_READ_ONLY="1", BMCP_EXEC="off")
+) as server:
+    before = call("scene", {})
+    assert "Cube" in str(before)
+    for args in ({"action":"launch","file":"/missing.blend"}, {"action":"close"}):
+        refused = call("session", args)
+        assert refused.get("isError") and refused["content"][0]["text"] == "Read only", refused
+    assert call("scene", {}) == before
+    assert not call("session", {"action":"list"}).get("isError")
+    server.stdin.close()
+    assert server.wait(timeout=15) == 0
+    print("Read-only session protections verified")
