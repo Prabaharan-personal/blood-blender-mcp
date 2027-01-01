@@ -48,6 +48,10 @@ with tempfile.TemporaryDirectory() as data_dir, subprocess.Popen(
     assert len(rpc("resources/list", {})["resources"]) == 3
     assert len(rpc("prompts/list", {})["prompts"]) == 4
     assert "red crate" in str(rpc("prompts/get", dict(name="game_asset", arguments={"asset":"red crate"})))
+    for prompt in ("game_asset", "product_render", "print_ready", "review_scene"):
+        instructions = str(rpc("prompts/get", {"name": prompt}))
+        for unsupported in ("set_geometry", "remesh", "action=check", "STL"):
+            assert unsupported not in instructions, instructions
     assert call("object", {"action":"create","bogus":True})["isError"]
     assert call("assets", {"action":"import"})["isError"]
     if os.getenv("ONLINE"):
