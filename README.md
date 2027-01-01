@@ -1,39 +1,112 @@
-# Blood Blender MCP 0.2
+# Blood Blender MCP
 
-This standalone implementation has no Rust server, Rust bridge or Cargo dependency. Blood compiles the MCP service and Blender operations into a shared library. The shell launcher starts one headless Blender and uses its embedded Python to load the library through ctypes.PyDLL. Blood calls bpy on the main thread using the CPython C API. The loader keeps the GIL held. The test driver is Python. Poly Haven catalog search uses the installed curl command.
+Control a headless Blender scene from a local [Model Context Protocol](https://modelcontextprotocol.io/) client. Create geometry, assign materials, insert keyframes, render a PNG, and save the result in one session.
 
-## Run
+[Download v0.2.0](https://github.com/Prabaharan-personal/blood-blender-mcp/releases/tag/v0.2.0) · [Tool schemas](tools.json) · [Integration examples](tests/integration.py) · [Apache 2.0](LICENSE)
 
-Use Linux x86-64 with a system Blender linked to libpython3.13.so.1.0. Tested with Debian Blender 4.3.2. A standalone Blender distribution using another Python ABI is incompatible. The file link/libpython3.13.so is a plain-text GNU linker directive. Install [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30) and Clang 19. A fresh checkout contains source only. Build the local `server.so` before launching the server.
+> **Compatibility** — Linux x86-64 with Blender linked to system CPython 3.13. Tested on Debian with Blender 4.3.2 and `libpython3.13.so.1.0`. Check the Python version embedded in Blender, even if your system Python is 3.13.
+
+## Install
+
+Check your Blender installation first.
+
+```sh
+blender -b --factory-startup --python-expr 'import sys; print(sys.version)'
+ldd "$(command -v blender)" | grep libpython3.13
+```
+
+### Linux release
+
+Download **blood-blender-mcp-0.2.0-linux-x86_64.tar.gz** and **SHA256SUMS** from the [release assets](https://github.com/Prabaharan-personal/blood-blender-mcp/releases/tag/v0.2.0). In the download directory, run
+
+```sh
+sha256sum -c SHA256SUMS
+tar -xzf blood-blender-mcp-0.2.0-linux-x86_64.tar.gz
+cd blood-blender-mcp-0.2.0
+realpath ./run
+```
+
+The release bundle includes the compiled library. Keep the extracted files together. GitHub’s automatic source archives require the build step below.
+
+### Build from source
+
+Install [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30) and Clang 19. The build script runs type checks, lint and unit tests before compiling `server.so`.
 
 ```sh
 git clone https://github.com/Prabaharan-personal/blood-blender-mcp.git
 cd blood-blender-mcp
 ./build
-python3 tests/integration.py
-./run
+realpath ./run
 ```
 
-The last command waits for MCP requests on standard input. If your MCP client starts the server, skip that command.
+## Connect an MCP client
 
-Add this configuration to your MCP client and replace the path if installed elsewhere.
+Use the absolute path printed by `realpath` in your client’s stdio configuration.
 
 ```json
-{"mcpServers":{"blender":{"command":"/path/to/blood-blender-mcp/run"}}}
+{
+  "mcpServers": {
+    "blender": {
+      "command": "/path/to/blood-blender-mcp/run"
+    }
+  }
+}
 ```
 
-Start with session launch. Create a mesh with object and arguments `{"action":"create","kind":"cube","name":"Block"}`. Inspect with scene. Use absolute file paths. Save your work using file save before ending the session. Session close clears the scene. Closing stdin exits Blender. Blender logs go to stderr.
+The client starts Blender. If you launch `./run` manually, it waits for newline-delimited JSON-RPC on stdin. Replies go to stdout and Blender logs go to stderr.
 
-## Scope and safety
+## Try a first scene
 
-One process serves one background scene. The server implements a subset of each of the 21 original tool families. See [tools.json](./tools.json) for the available parameters. It does not reproduce all of the upstream project's behavior. Major omissions include interactive multi-instance control, TCP sessions, background render jobs, cancellation, advanced geometry and node editing, asset downloads and providers beyond Poly Haven, and the guarded Python interpreter. Stage reuses its own camera and area light across calls. Previews change render settings. Batch rollback uses Blender undo, which cannot reverse external side effects. The revision counter tracks edits made by this server, not external changes.
+Call these tools in order on the same connection. Choose writable absolute paths for the two output files.
 
-Use a trusted local MCP client. File operations run with your account permissions. Script execution is disabled unless BMCP_EXEC=full, which allows arbitrary Python. The integration test enables this only for its trusted test inputs. Set `BMCP_READ_ONLY=1` to block mutations, including session close and launch with a file. This convenience filter cannot isolate an untrusted client.
+| Tool | Arguments |
+| --- | --- |
+| `session` | `{"action":"launch","headless":true}` |
+| `object` | `{"action":"create","kind":"sphere","name":"Orb","location":[0,0,2]}` |
+| `material` | `{"name":"Blue","objects":["Orb"],"base_color":[0.05,0.25,0.9,1]}` |
+| `stage` | `{"camera":"iso","lighting":"studio"}` |
+| `render` | `{"action":"run","resolution":[512,512],"samples":8,"output":"/tmp/orb.png"}` |
+| `file` | `{"action":"save","path":"/tmp/orb.blend"}` |
 
-## Tests
+**Save before closing.** Session close clears the scene. Closing stdin exits Blender.
 
-Run `python3 tests/integration.py` after building. Add `ONLINE=1` for live Poly Haven search. The suite uses a fresh headless Blender and checks responses including previews, a Cycles still, bake, failed batch rollback and undo.
+## Supported tools
 
-## Attribution
+The server exposes 21 tool families. See [tools.json](tools.json) for accepted arguments and [prompts.json](prompts.json) and [resources.json](resources.json) for discovery metadata.
 
-Based on EL4CTEO/rust-blender-mcp v0.8.0 at bac19e50959db362d1cdb0ff9f4b9b37e8fd2c51, Apache-2.0. Tool definitions, prompt and resource metadata were adapted from upstream. Implementation rewritten in Blood. See LICENSE.
+| Workflow | Tools |
+| --- | --- |
+| Sessions and files | `session`, `file`, `scene` |
+| Geometry and inspection | `object`, `mesh_edit`, `modifier`, `inspect`, `measure`, `set` |
+| Shading and textures | `material`, `nodes`, `uv`, `bake`, `assets` |
+| Animation and images | `animate`, `stage`, `look`, `render` |
+| Automation and history | `batch`, `undo`, `exec` |
+
+Each connection controls one background scene. Stage reuses its camera and area light. Previews change render settings. Batch validates steps before execution and uses Blender undo for rollback. Undo cannot reverse external side effects.
+
+This port supports a subset of the upstream operations. It omits interactive and remote sessions, background render jobs, cancellation, advanced geometry and node editing, asset imports and guarded Python execution. Asset search uses Poly Haven and requires curl and network access.
+
+## Permissions
+
+Use a trusted MCP client and a low-privilege account. File operations run with your account permissions.
+
+| Environment variable | Effect |
+| --- | --- |
+| `BLENDER_PATH` | Select a compatible Blender executable. Defaults to `blender` on PATH. |
+| `BMCP_READ_ONLY=1` | Blocks mutations, including opening a session file and closing a session. This filter cannot isolate untrusted clients. |
+| `BMCP_EXEC=full` | Allows arbitrary Python execution. Leave unset to keep scripts disabled. |
+
+## Verify the installation
+
+```sh
+python3 tests/integration.py
+ONLINE=1 python3 tests/integration.py
+```
+
+The first command checks discovery, scene edits, validation, rollback, rendering, baking, undo and read-only protections. The second adds live Poly Haven search. The suite enables script execution for its own trusted test inputs.
+
+## Implementation and attribution
+
+Blood implements the MCP server and scene operations. The launcher loads the Blood shared library through Blender’s embedded Python using `ctypes.PyDLL`. Blood calls `bpy` through the CPython C API on Blender’s main thread. The [linker script](link/libpython3.13.so) is plain text. No Rust toolchain or Rust bridge is required.
+
+Adapted from [EL4CTEO/rust-blender-mcp v0.8.0](https://github.com/EL4CTEO/rust-blender-mcp/tree/bac19e50959db362d1cdb0ff9f4b9b37e8fd2c51). Tool definitions, prompts and resource metadata derive from upstream. See [LICENSE](LICENSE).
