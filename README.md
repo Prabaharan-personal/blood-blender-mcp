@@ -17,7 +17,7 @@ ldd "$(command -v blender)" | grep libpython3.13
 
 ### Linux release
 
-Download **blood-blender-mcp-0.2.0-linux-x86_64.tar.gz** and **SHA256SUMS** from the [release assets](https://github.com/Prabaharan-personal/blood-blender-mcp/releases/tag/v0.2.0). In the download directory, run
+Download [blood-blender-mcp-0.2.0-linux-x86_64.tar.gz](https://raw.githubusercontent.com/Prabaharan-personal/blood-blender-mcp/50ac7f1828d504b0e510333d7ad2c6b1d966b765/blood-blender-mcp-0.2.0-linux-x86_64.tar.gz) and [SHA256SUMS](https://raw.githubusercontent.com/Prabaharan-personal/blood-blender-mcp/50ac7f1828d504b0e510333d7ad2c6b1d966b765/SHA256SUMS). In the download directory, run
 
 ```sh
 sha256sum -c SHA256SUMS
